@@ -1827,8 +1827,15 @@ impl TabViewer for Tabs<'_> {
         }
     }
 
-    fn closeable(&mut self, _tab: &mut Pane) -> bool {
-        false
+    /// The graphics window cannot be closed; the navigators can, because
+    /// View › Panes brings them back (fix F2).
+    ///
+    /// `egui_dock` 0.22 asks `is_closeable` only. The shell used to
+    /// override the older `closeable`, which 0.22 deprecated and no longer
+    /// calls, so every tab silently got a close button: that is how the
+    /// field test lost the graphics window and the navigators.
+    fn is_closeable(&self, tab: &Pane) -> bool {
+        layout::is_closeable(*tab)
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Pane) {

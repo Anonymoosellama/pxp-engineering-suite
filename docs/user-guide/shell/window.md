@@ -27,9 +27,9 @@ open:
 - Click a ticked pane to bring it to the front of its group.
 - Click an unticked pane to put it back where the default layout keeps it
   (navigators on the left, graphics on the right).
-- Untick a navigator to hide it. The graphics window cannot be hidden: if
-  it ever leaves the layout, PXP puts it back and says so on the status
-  line.
+- Untick a navigator, or click the ✕ on its tab, to close it. The
+  graphics window has no ✕ and cannot be closed: if it ever leaves the
+  layout, PXP puts it back and says so on the status line.
 
 **View › Reset Layout** restores the default layout in one step. Layouts
 are not yet remembered between sessions.

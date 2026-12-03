@@ -8,19 +8,20 @@
 //!
 //! **Why this module exists (field test 2026-11-24, fix F2).** The tester
 //! closed the graphics window and the navigators and found no way to get
-//! them back. `egui_dock` 0.22 offers no close button here (tabs are not
-//! closeable, leaves have no close-all button, floating windows have no
-//! close button and stay inside the dock area), so the likely route is a
-//! pane dragged into another pane's tab group or into a floating window
-//! and then hidden behind other tabs or the window. Either way the shell
-//! had no menu to bring a pane back. The fix:
+//! them back. Cause: `egui_dock` 0.22 decides whether a tab has a close
+//! button with `TabViewer::is_closeable` (default: yes). The shell
+//! overrode the older `closeable`, which 0.22 deprecated and never calls,
+//! so every tab had a close button, and nothing could reopen a closed one.
+//! The fix:
 //!
-//! 1. View › Panes lists every pane with a tick for "open". Clicking an
-//!    open pane brings it to the front of its group; clicking a hidden one
-//!    puts it back where the default layout keeps it ([`show_pane`],
-//!    [`hide_pane`]).
-//! 2. View › Reset Layout rebuilds the default layout ([`default_layout`]).
-//! 3. [`ensure_graphics`] runs every frame and puts the graphics window
+//! 1. [`is_closeable`]: the graphics window has no close button; the
+//!    navigators keep theirs.
+//! 2. View › Panes lists every pane with a tick for "open". Clicking an
+//!    open pane brings it to the front of its group (it may be hidden
+//!    behind another tab); clicking a closed one puts it back where the
+//!    default layout keeps it ([`show_pane`], [`hide_pane`]).
+//! 3. View › Reset Layout rebuilds the default layout ([`default_layout`]).
+//! 4. [`ensure_graphics`] runs every frame and puts the graphics window
 //!    back if it has gone by any route, so the part can always be seen.
 //!
 //! **Data flow.** `Shell` owns the `DockState<Pane>`; the View menu and
@@ -46,6 +47,13 @@ const NAVIGATOR_FRACTION: f32 = 0.2;
 
 /// The navigator panes (everything except the graphics window).
 const NAVIGATORS: [Pane; 3] = [Pane::PartNavigator, Pane::AssemblyNavigator, Pane::Roles];
+
+/// Whether `pane` shows a close button on its tab: every pane except the
+/// graphics window.
+#[must_use]
+pub fn is_closeable(pane: Pane) -> bool {
+    pane != Pane::Graphics
+}
 
 /// The default layout: the three navigators stacked as tabs in a left
 /// column, the graphics window filling the rest.
@@ -156,6 +164,14 @@ mod tests {
         let window = dock.add_window(vec![tab]);
         dock.remove_surface(window);
         assert!(!is_open(dock, pane));
+    }
+
+    #[test]
+    fn only_the_graphics_window_has_no_close_button() {
+        assert!(!is_closeable(Pane::Graphics));
+        for n in NAVIGATORS {
+            assert!(is_closeable(n), "{n:?}");
+        }
     }
 
     #[test]
