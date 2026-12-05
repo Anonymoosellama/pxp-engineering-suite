@@ -15,9 +15,15 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+fn test_recovery_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("pxp-cli-recovery-{}", std::process::id()))
+}
+
 fn cli(args: &[&str]) -> (bool, String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_pxp-cli"))
         .args(args)
+        // Recovery data goes to a test folder, not the real per-user one.
+        .env("PXP_RECOVERY_DIR", test_recovery_dir())
         .output()
         .expect("run pxp-cli");
     (

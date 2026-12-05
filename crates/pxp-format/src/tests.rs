@@ -12,13 +12,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-/// A fresh directory per test (tests run in parallel).
+/// A fresh directory per test (tests run in parallel). Also points the
+/// recovery folder at a test folder for this process, so tests never write
+/// into the real per-user one (every test's part path differs, so they can
+/// share it).
 fn dir(tag: &str) -> PathBuf {
+    let _ = set_recovery_root(
+        std::env::temp_dir().join(format!("pxp-format-recovery-{}", std::process::id())),
+    );
     let n = COUNTER.fetch_add(1, Ordering::Relaxed);
     let d = std::env::temp_dir().join(format!("pxp-format-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
     d
+}
+
+/// File names in `dir`, sorted.
+fn only_files_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }
 
 fn doc() -> Document {
@@ -183,7 +199,9 @@ fn save_clears_the_journal_and_keeps_backups() {
         opened.document.snapshot().expression_value("width"),
         Some(Quantity::from_internal(4.0, Dim::LENGTH))
     );
-    let bak1 = PartFile::open_read_only(&sidecar(&path, ".bak1")).unwrap();
+    // Backups are in the recovery folder, not beside the part.
+    assert!(!sidecar(&path, ".bak1").exists());
+    let bak1 = PartFile::open_read_only(&opened.file.recovery_dir().backup(1)).unwrap();
     assert_eq!(
         bak1.document.snapshot().expression_value("width"),
         Some(Quantity::from_internal(3.0, Dim::LENGTH))
@@ -322,7 +340,12 @@ fn save_as_moves_lock_and_journal() {
     let mut file = PartFile::create(&a, PartMeta::millimetre(), &d).unwrap();
     file.save_as(&b, &d, PartMeta::millimetre()).unwrap();
     assert_eq!(file.path(), b.as_path());
-    assert!(!sidecar(&a, ".journal").exists(), "old journal removed");
+    assert!(
+        !RecoveryDir::for_part(&a).journal().exists(),
+        "old journal removed"
+    );
+    assert!(!sidecar(&a, ".lock").exists(), "old lock file removed");
+    assert!(sidecar(&b, ".lock").exists(), "new lock file while open");
     assert!(
         matches!(PartFile::open(&b), Err(FormatError::Platform(_))),
         "new path held"
@@ -364,11 +387,18 @@ fn clean_close_removes_the_journal_and_keeps_unsaved_work() {
     let dir = dir("close");
     let path = dir.join("part.pxp");
     let file = PartFile::create(&path, PartMeta::millimetre(), &sample_doc()).unwrap();
-    assert!(sidecar(&path, ".journal").exists());
-    file.close().unwrap();
+    let journal = file.recovery_dir().journal();
+    assert!(journal.exists());
     assert!(
         !sidecar(&path, ".journal").exists(),
-        "clean close leaves no journal"
+        "journal not beside the part"
+    );
+    file.close().unwrap();
+    assert!(!journal.exists(), "clean close leaves no journal");
+    assert_eq!(
+        only_files_in(&dir),
+        vec!["part.pxp".to_owned()],
+        "a cleanly closed part leaves only the part in its folder"
     );
     // Reopen, record a transaction without saving, close: the work is kept.
     let Opened {
@@ -419,7 +449,7 @@ fn autosave_survives_a_lost_journal_and_goes_stale_on_save() {
     assert!(written.exists());
     // The crash, and the journal is lost too (the autosave's reason to exist).
     drop(file);
-    std::fs::remove_file(sidecar(&path, ".journal")).unwrap();
+    std::fs::remove_file(RecoveryDir::for_part(&path).journal()).unwrap();
     let opened = PartFile::open(&path).unwrap();
     assert!(opened.recovery.is_none());
     assert_eq!(opened.autosave.as_deref(), Some(written.as_path()));
@@ -459,4 +489,109 @@ fn an_autosave_of_another_save_is_ignored() {
         "an autosave of an earlier save is not offered"
     );
     assert!(!written.exists(), "and it is removed");
+}
+
+#[test]
+fn saving_and_closing_leaves_only_the_part_beside_it() {
+    // The field test of 2026-12-05: `.bak1`, `.journal` and `.lock` used to
+    // stay beside the part.
+    let dir = dir("onlypart");
+    let path = dir.join("part.pxp");
+    let mut d = sample_doc();
+    let mut file = PartFile::create(&path, PartMeta::millimetre(), &d).unwrap();
+    assert!(
+        sidecar(&path, ".lock").exists(),
+        "the lock is beside the part while open"
+    );
+    for i in 1..=2 {
+        d.transact(&format!("Edit {i}"), |tx| {
+            tx.set_expression("width", &format!("{i}mm"))
+        })
+        .unwrap();
+        file.save(&d, PartMeta::millimetre()).unwrap();
+    }
+    file.autosave(&d).unwrap();
+    let rec = file.recovery_dir().clone();
+    assert_eq!(file.backups().len(), 2);
+    assert!(rec.backup(1).exists() && rec.autosave().exists());
+    file.close().unwrap();
+    assert_eq!(only_files_in(&dir), vec!["part.pxp".to_owned()]);
+    // Backups stay in the recovery folder; journal and autosave are gone.
+    assert!(rec.backup(1).exists() && rec.backup(2).exists());
+    assert!(!rec.journal().exists() && !rec.autosave().exists());
+}
+
+#[test]
+fn dropping_without_close_still_removes_the_lock_file() {
+    // The shell's window closing, or an error path, drops the file.
+    let dir = dir("droplock");
+    let path = dir.join("part.pxp");
+    let file = PartFile::create(&path, PartMeta::millimetre(), &sample_doc()).unwrap();
+    drop(file);
+    assert!(!sidecar(&path, ".lock").exists());
+    // The journal is kept (it may hold unsaved work), in the recovery folder.
+    assert!(RecoveryDir::for_part(&path).journal().exists());
+}
+
+#[test]
+fn a_stale_lock_file_left_by_a_crash_does_not_block_and_is_removed_on_close() {
+    let dir = dir("stalelock");
+    let path = dir.join("part.pxp");
+    PartFile::create(&path, PartMeta::millimetre(), &sample_doc())
+        .unwrap()
+        .close()
+        .unwrap();
+    // What a killed session leaves behind.
+    std::fs::write(sidecar(&path, ".lock"), "pid 1 on elsewhere\n").unwrap();
+    let opened = PartFile::open(&path).unwrap();
+    opened.file.close().unwrap();
+    assert_eq!(only_files_in(&dir), vec!["part.pxp".to_owned()]);
+}
+
+#[test]
+fn a_view_only_open_touches_no_files() {
+    let dir = dir("viewonly");
+    let path = dir.join("part.pxp");
+    PartFile::create(&path, PartMeta::millimetre(), &sample_doc())
+        .unwrap()
+        .close()
+        .unwrap();
+    let rec = RecoveryDir::for_part(&path);
+    let viewed = PartFile::open_read_only(&path).unwrap();
+    assert_eq!(only_files_in(&dir), vec!["part.pxp".to_owned()]);
+    drop(viewed);
+    assert!(!rec.journal().exists());
+}
+
+#[test]
+fn side_files_from_older_versions_are_moved_in_and_their_work_is_offered() {
+    // A part saved before the recovery folder existed, with unsaved work in
+    // its old `.journal` and a backup beside it.
+    let dir = dir("legacy");
+    let path = dir.join("part.pxp");
+    let mut d = sample_doc();
+    let mut file = PartFile::create(&path, PartMeta::millimetre(), &d).unwrap();
+    file.save(&d, PartMeta::millimetre()).unwrap();
+    let changes = d.subscribe();
+    d.transact("Unsaved edit", |tx| tx.set_expression("depth", "9mm"))
+        .unwrap();
+    file.record(&d.snapshot(), &changes.try_recv().unwrap())
+        .unwrap();
+    let rec = file.recovery_dir().clone();
+    drop(file);
+    // Put the side files where old versions kept them.
+    std::fs::rename(rec.journal(), sidecar(&path, ".journal")).unwrap();
+    std::fs::rename(rec.backup(1), sidecar(&path, ".bak1")).unwrap();
+    let mut opened = PartFile::open(&path).unwrap();
+    assert_eq!(
+        opened.recovery.as_ref().map(|r| r.last_label.as_str()),
+        Some("Unsaved edit"),
+        "the old journal's work is still offered"
+    );
+    assert!(rec.journal().exists() && rec.backup(1).exists());
+    let restored = opened.file.recovered_document().unwrap();
+    assert!(restored.snapshot().expression("depth").is_some());
+    opened.file.discard_recovery().unwrap();
+    opened.file.close().unwrap();
+    assert_eq!(only_files_in(&dir), vec!["part.pxp".to_owned()]);
 }
