@@ -30,11 +30,12 @@
 
 use crate::defaults::{Defaults, Level};
 use crate::dialog::{Dialog, Outcome};
-use crate::keys::{Chord, ShortcutMap};
+use crate::keys::{self, Chord, KeyLog, ShortcutMap};
+use crate::layout;
 use crate::ribbon::{self, Role};
 use crate::viewport::{Overlay, Pick, ViewPane};
 use eframe::egui;
-use egui_dock::{DockArea, DockState, NodeIndex, TabViewer};
+use egui_dock::{DockArea, DockState, TabViewer};
 use pxp_app_modeling::session::{OpenNotes, PartSession, Primitive};
 use pxp_appkit::{AppId, AppRegistry, UiContext};
 use pxp_doc::{ObjectId, ObjectState};
@@ -98,6 +99,17 @@ pub enum Pane {
     Roles,
     /// The graphics window.
     Graphics,
+}
+
+/// The fixed title of a pane (the graphics tab shows the part's name
+/// instead, see `Tabs::title`).
+fn pane_title(pane: Pane) -> &'static str {
+    match pane {
+        Pane::PartNavigator => "Part Navigator",
+        Pane::AssemblyNavigator => "Assembly Navigator",
+        Pane::Roles => "Roles",
+        Pane::Graphics => "Graphics Window",
+    }
 }
 
 /// The selection filter on the top border bar.
@@ -198,6 +210,23 @@ struct State {
     /// rasteriser, no renderer).
     gpu_warning: Option<String>,
     last_tick: Instant,
+    /// Which panes are in the dock, refreshed each frame before drawing
+    /// (in `layout::ALL_PANES` order), so the View menu can tick them.
+    open_panes: [bool; 4],
+    /// A View › Panes or Reset Layout click, applied to the dock after
+    /// the frame is drawn (the dock is owned by `Shell`, not `State`).
+    layout_request: Option<LayoutRequest>,
+    /// Raw keyboard events, for Help › Keyboard Log (fix F1).
+    key_log: KeyLog,
+    key_log_open: bool,
+}
+
+/// A change to the dock layout asked for from the View menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LayoutRequest {
+    Show(Pane),
+    Hide(Pane),
+    Reset,
 }
 
 /// The desktop shell (an `eframe::App`).
@@ -250,12 +279,7 @@ impl Shell {
             v.camera.projection = Projection::Perspective;
         }
         let shortcuts = build_shortcuts(&registry, &defaults);
-        let mut dock = DockState::new(vec![Pane::Graphics]);
-        let _ = dock.main_surface_mut().split_left(
-            NodeIndex::root(),
-            0.2,
-            vec![Pane::PartNavigator, Pane::AssemblyNavigator, Pane::Roles],
-        );
+        let dock = layout::default_layout();
         let mut startup_warnings = warnings;
         for (chord, kept, lost) in &shortcuts.conflicts {
             startup_warnings.push(format!(
@@ -313,6 +337,10 @@ impl Shell {
             startup_warnings,
             gpu_warning,
             last_tick: Instant::now(),
+            open_panes: [true; 4],
+            layout_request: None,
+            key_log: KeyLog::default(),
+            key_log_open: false,
         };
         st.switch_app("pxp.modeling");
         if let Some(w) = st.startup_warnings.first().cloned() {
@@ -323,6 +351,49 @@ impl Shell {
             st.open(&path);
         }
         Self { dock, st }
+    }
+}
+
+/// One Keyboard Log line for a key or text event; `None` for other events
+/// and for key releases (they add noise, not information).
+fn describe_key_event(e: &egui::Event, focus: bool) -> Option<String> {
+    let mods = |m: &egui::Modifiers| {
+        let mut s = String::new();
+        for (on, name) in [
+            (m.ctrl, "Ctrl"),
+            (m.command && !m.ctrl, "Cmd"),
+            (m.alt, "Alt"),
+            (m.shift, "Shift"),
+        ] {
+            if on {
+                s.push_str(name);
+                s.push('+');
+            }
+        }
+        s
+    };
+    let focus = if focus {
+        "  [text field has focus]"
+    } else {
+        ""
+    };
+    match e {
+        egui::Event::Key {
+            key,
+            physical_key,
+            pressed: true,
+            repeat,
+            modifiers,
+        } => Some(format!(
+            "key   {}{}  (physical {}){}{}",
+            mods(modifiers),
+            key.name(),
+            physical_key.map_or("unknown", egui::Key::name),
+            if *repeat { "  [repeat]" } else { "" },
+            focus,
+        )),
+        egui::Event::Text(t) => Some(format!("text  {t:?}{focus}")),
+        _ => None,
     }
 }
 
@@ -672,74 +743,159 @@ impl State {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.egui_wants_keyboard_input() {
+        // Record every key and text event first, before anything can
+        // return early, so Help › Keyboard Log shows exactly what arrived
+        // (fix F1). `focus` says whether a text field had the keyboard:
+        // shortcuts are not run then, by design.
+        let focus = ctx.egui_wants_keyboard_input();
+        if self.key_log_open {
+            let lines: Vec<String> = ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|e| describe_key_event(e, focus))
+                    .collect()
+            });
+            for l in lines {
+                self.key_log.push(l);
+            }
+        }
+        if focus {
             // A text field has focus: Esc still cancels a dialog.
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) && self.dialog.is_some() {
                 self.finish_dialog(Outcome::Cancel);
             }
             return;
         }
-        let presses: Vec<(egui::Key, egui::Modifiers)> = ctx.input(|i| {
+        let presses: Vec<(egui::Key, Option<egui::Key>, egui::Modifiers)> = ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
                     egui::Event::Key {
                         key,
+                        physical_key,
                         pressed: true,
                         repeat: false,
                         modifiers,
-                        ..
-                    } => Some((*key, *modifiers)),
+                    } => Some((*key, *physical_key, *modifiers)),
                     _ => None,
                 })
                 .collect()
         });
-        for (key, m) in presses {
-            let chord = Chord {
-                ctrl: m.command,
-                alt: m.alt,
-                shift: m.shift,
-                key: key.name().to_owned(),
-            };
-            let text = chord.to_string();
-            match text.as_str() {
-                "Home" => self.with_view(|v| v.standard_view(StandardView::Trimetric)),
-                "End" => self.with_view(|v| v.standard_view(StandardView::Isometric)),
-                "F8" => self.with_view(ViewPane::snap),
-                "Ctrl+F" => self.with_view(ViewPane::fit),
-                "Ctrl+Z" => self.undo(false),
-                "Ctrl+Y" => self.undo(true),
-                "Ctrl+S" => self.save(),
-                "Ctrl+N" => {
-                    self.prompt = Some(FilePrompt {
-                        new: true,
-                        path: "model1.pxp".into(),
-                        inch: self.defaults.text("units", "mm") == "in",
-                    });
-                }
-                "Ctrl+O" => {
-                    self.prompt = Some(FilePrompt {
-                        new: false,
-                        path: String::new(),
-                        inch: false,
-                    });
-                }
-                "Escape" => {
-                    if self.dialog.is_some() {
-                        self.finish_dialog(Outcome::Cancel);
-                    } else {
-                        self.selection = None;
-                        self.apply_highlight();
-                    }
-                }
-                "Enter" if self.dialog.is_some() => self.finish_dialog(Outcome::Ok),
-                _ => {
-                    if let Some(id) = self.shortcuts.command(&chord).map(str::to_owned) {
-                        self.run_command(&id);
-                    }
+        for (key, physical, m) in presses {
+            // Logical chord first, physical as the fallback (see
+            // `keys::chords_for_press`); the first chord that does
+            // something wins, so one press never runs two commands.
+            let candidates = keys::chords_for_press(
+                key.name(),
+                physical.map(egui::Key::name),
+                m.command,
+                m.alt,
+                m.shift,
+            );
+            let mut ran = None;
+            for chord in &candidates {
+                if let Some(what) = self.run_chord(chord) {
+                    ran = Some((chord.to_string(), what));
+                    break;
                 }
             }
+            if self.key_log_open {
+                self.key_log.push(match ran {
+                    Some((chord, what)) => format!("    -> {chord}: {what}"),
+                    None => format!(
+                        "    -> no command for {}",
+                        candidates
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(" or ")
+                    ),
+                });
+            }
         }
+    }
+
+    /// Runs what `chord` is bound to: the shell's fixed keys first, then
+    /// the remappable command table. Returns a short description of what
+    /// ran, or `None` if the chord is unbound (so the caller can try the
+    /// next candidate).
+    fn run_chord(&mut self, chord: &Chord) -> Option<String> {
+        let text = chord.to_string();
+        match text.as_str() {
+            "Home" => self.with_view(|v| v.standard_view(StandardView::Trimetric)),
+            "End" => self.with_view(|v| v.standard_view(StandardView::Isometric)),
+            "F8" => self.with_view(ViewPane::snap),
+            "Ctrl+F" => self.with_view(ViewPane::fit),
+            "Ctrl+Z" => self.undo(false),
+            "Ctrl+Y" => self.undo(true),
+            "Ctrl+S" => self.save(),
+            "Ctrl+N" => {
+                self.prompt = Some(FilePrompt {
+                    new: true,
+                    path: "model1.pxp".into(),
+                    inch: self.defaults.text("units", "mm") == "in",
+                });
+            }
+            "Ctrl+O" => {
+                self.prompt = Some(FilePrompt {
+                    new: false,
+                    path: String::new(),
+                    inch: false,
+                });
+            }
+            "Escape" => {
+                if self.dialog.is_some() {
+                    self.finish_dialog(Outcome::Cancel);
+                } else {
+                    self.selection = None;
+                    self.apply_highlight();
+                }
+            }
+            "Enter" if self.dialog.is_some() => self.finish_dialog(Outcome::Ok),
+            _ => {
+                let id = self.shortcuts.command(chord).map(str::to_owned)?;
+                self.run_command(&id);
+                return Some(format!("command {id}"));
+            }
+        }
+        Some(format!("shell key {text}"))
+    }
+
+    /// Help › Keyboard Log: the raw key events, for diagnosing a shortcut
+    /// that does nothing (fix F1). Recording runs only while it is open.
+    fn keyboard_log_window(&mut self, ctx: &egui::Context) {
+        if !self.key_log_open {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("Keyboard Log")
+            .open(&mut open)
+            .default_width(460.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Press the shortcut with the graphics window focused. \
+                     No line at all means another program took the key \
+                     before PXP saw it.",
+                );
+                ui.horizontal(|ui| {
+                    if ui.button("Copy").clicked() {
+                        ui.ctx().copy_text(self.key_log.text());
+                    }
+                    if ui.button("Clear").clicked() {
+                        self.key_log.clear();
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .stick_to_bottom(true)
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for l in self.key_log.lines() {
+                            ui.monospace(l);
+                        }
+                    });
+            });
+        self.key_log_open = open;
     }
 
     /// The graphics window has drawn at least once (it has a size).
@@ -860,9 +1016,16 @@ impl State {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button("Help").clicked() {
-                    self.about_open = true;
-                }
+                ui.menu_button("Help", |ui| {
+                    if ui.button("Keyboard Log").clicked() {
+                        self.key_log_open = true;
+                        ui.close();
+                    }
+                    if ui.button("About PXP").clicked() {
+                        self.about_open = true;
+                        ui.close();
+                    }
+                });
                 if ui.button("Customer Defaults").clicked() {
                     self.defaults_open = true;
                 }
@@ -1072,6 +1235,33 @@ impl State {
     }
 
     fn view_menu(&mut self, ui: &mut egui::Ui) {
+        // Panes (fix F2): a closed or lost pane can always be brought back
+        // here. The graphics window is listed but cannot be unticked.
+        ui.menu_button("Panes", |ui| {
+            for (i, pane) in layout::ALL_PANES.iter().enumerate() {
+                let mut open = self.open_panes.get(i).copied().unwrap_or(true);
+                let label = pane_title(*pane);
+                if *pane == Pane::Graphics {
+                    // Clicking it brings the graphics window to the front.
+                    if ui.checkbox(&mut open, label).clicked() {
+                        self.layout_request = Some(LayoutRequest::Show(*pane));
+                    }
+                    continue;
+                }
+                if ui.checkbox(&mut open, label).changed() {
+                    self.layout_request = Some(if open {
+                        LayoutRequest::Show(*pane)
+                    } else {
+                        LayoutRequest::Hide(*pane)
+                    });
+                }
+            }
+        });
+        if ui.button("Reset Layout").clicked() {
+            self.layout_request = Some(LayoutRequest::Reset);
+            ui.close();
+        }
+        ui.separator();
         for v in StandardView::ALL {
             if ui.button(v.label()).clicked() {
                 self.with_view(|p| p.standard_view(v));
@@ -1614,9 +1804,7 @@ impl TabViewer for Tabs<'_> {
 
     fn title(&mut self, tab: &mut Pane) -> egui::WidgetText {
         match tab {
-            Pane::PartNavigator => "Part Navigator".into(),
-            Pane::AssemblyNavigator => "Assembly Navigator".into(),
-            Pane::Roles => "Roles".into(),
+            Pane::PartNavigator | Pane::AssemblyNavigator | Pane::Roles => pane_title(*tab).into(),
             Pane::Graphics => self
                 .st
                 .session
@@ -1639,8 +1827,15 @@ impl TabViewer for Tabs<'_> {
         }
     }
 
-    fn closeable(&mut self, _tab: &mut Pane) -> bool {
-        false
+    /// The graphics window cannot be closed; the navigators can, because
+    /// View › Panes brings them back (fix F2).
+    ///
+    /// `egui_dock` 0.22 asks `is_closeable` only. The shell used to
+    /// override the older `closeable`, which 0.22 deprecated and no longer
+    /// calls, so every tab silently got a close button: that is how the
+    /// field test lost the graphics window and the navigators.
+    fn is_closeable(&self, tab: &Pane) -> bool {
+        layout::is_closeable(*tab)
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Pane) {
@@ -1731,6 +1926,19 @@ impl Tabs<'_> {
 impl eframe::App for Shell {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Keep the graphics window in the dock whatever happened to it,
+        // then record which panes are open for the View menu (fix F2).
+        if layout::ensure_graphics(&mut self.dock) {
+            self.st.say(
+                Severity::Info,
+                "The graphics window was restored to the layout",
+            );
+        }
+        for (i, pane) in layout::ALL_PANES.iter().enumerate() {
+            if let Some(slot) = self.st.open_panes.get_mut(i) {
+                *slot = layout::is_open(&self.dock, *pane);
+            }
+        }
         let st = &mut self.st;
         st.frame += 1;
         st.autostart(&ctx);
@@ -1750,6 +1958,9 @@ impl eframe::App for Shell {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
+                // Tabs are not closeable and leaves have no close-all
+                // button; a pane moved out of sight comes back from
+                // View › Panes or View › Reset Layout (fix F2).
                 DockArea::new(&mut self.dock)
                     .show_leaf_close_all_buttons(false)
                     .show_leaf_collapse_buttons(false)
@@ -1774,6 +1985,19 @@ impl eframe::App for Shell {
         }
         st.graphics_menu(&ctx);
         st.dialogs(&ctx, hover);
+        st.keyboard_log_window(&ctx);
+        if let Some(request) = st.layout_request.take() {
+            match request {
+                LayoutRequest::Show(p) => layout::show_pane(&mut self.dock, p),
+                LayoutRequest::Hide(p) => {
+                    let _ = layout::hide_pane(&mut self.dock, p);
+                }
+                LayoutRequest::Reset => {
+                    self.dock = layout::default_layout();
+                    self.st.say(Severity::Info, "Layout reset");
+                }
+            }
+        }
         // Autosave needs a tick even when nothing moves.
         ctx.request_repaint_after(Duration::from_secs(5));
     }

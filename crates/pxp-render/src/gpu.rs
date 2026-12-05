@@ -263,6 +263,63 @@ pub struct Scene {
     next_id: u32,
 }
 
+/// GPU vertices and indices for one body's mesh.
+///
+/// Picking needs a face id per vertex, but neighbouring faces share
+/// boundary vertices, so each mesh vertex becomes one GPU vertex per face
+/// using it. Corners at singular points (a cone's tip) get a vertex of
+/// their own with a repaired normal, so the tip shades sharp (fix F6; see
+/// [`crate::normals`]).
+fn build_vertices(
+    mesh: &MeshInput,
+    origin: V3,
+    first_id: u32,
+    color: [f32; 4],
+) -> (Vec<Vertex>, Vec<u32>) {
+    let mut remap: std::collections::HashMap<(u32, u32), u32> = std::collections::HashMap::new();
+    let mut vertices: Vec<Vertex> = Vec::with_capacity(mesh.positions.len());
+    let mut indices: Vec<u32> = Vec::with_capacity(mesh.triangles.len() * 3);
+    // Corners the repair overrides get a vertex of their own; every other
+    // corner shares its (vertex, face) vertex.
+    let overrides = crate::normals::corner_overrides(
+        &mesh.positions,
+        &mesh.normals,
+        &mesh.triangles,
+        &mesh.tri_face,
+    );
+    for (t, tri) in mesh.triangles.iter().enumerate() {
+        let face = mesh.tri_face.get(t).copied().unwrap_or(0);
+        for (corner, &v) in tri.iter().enumerate() {
+            let next = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
+            if let Some(normal) = overrides.get(3 * t + corner).copied().flatten() {
+                vertices.push(Vertex {
+                    pos: rel(
+                        mesh.positions.get(v as usize).copied().unwrap_or([0.0; 3]),
+                        origin,
+                    ),
+                    normal,
+                    id: first_id + face,
+                    color,
+                });
+                indices.push(next);
+                continue;
+            }
+            let k = *remap.entry((v, face)).or_insert_with(|| {
+                let i = v as usize;
+                vertices.push(Vertex {
+                    pos: rel(mesh.positions.get(i).copied().unwrap_or([0.0; 3]), origin),
+                    normal: mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
+                    id: first_id + face,
+                    color,
+                });
+                next
+            });
+            indices.push(k);
+        }
+    }
+    (vertices, indices)
+}
+
 /// Narrows to the GPU's `f32` after moving to the scene origin.
 #[allow(clippy::cast_possible_truncation)]
 fn rel(p: [f64; 3], o: V3) -> [f32; 3] {
@@ -334,30 +391,7 @@ impl Scene {
             faces,
         };
         self.next_id = self.next_id.saturating_add(faces.max(1));
-        let mut remap: std::collections::HashMap<(u32, u32), u32> =
-            std::collections::HashMap::new();
-        let mut vertices: Vec<Vertex> = Vec::with_capacity(mesh.positions.len());
-        let mut indices: Vec<u32> = Vec::with_capacity(mesh.triangles.len() * 3);
-        for (t, tri) in mesh.triangles.iter().enumerate() {
-            let face = mesh.tri_face.get(t).copied().unwrap_or(0);
-            for &v in tri {
-                let next = u32::try_from(vertices.len()).unwrap_or(u32::MAX);
-                let k = *remap.entry((v, face)).or_insert_with(|| {
-                    let i = v as usize;
-                    vertices.push(Vertex {
-                        pos: rel(
-                            mesh.positions.get(i).copied().unwrap_or([0.0; 3]),
-                            self.origin,
-                        ),
-                        normal: mesh.normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]),
-                        id: ids.first + face,
-                        color,
-                    });
-                    next
-                });
-                indices.push(k);
-            }
-        }
+        let (vertices, indices) = build_vertices(mesh, self.origin, ids.first, color);
         let mut edge_points: Vec<[f32; 3]> = Vec::new();
         for line in &mesh.edges {
             for pair in line.windows(2) {
