@@ -37,6 +37,10 @@ fn scratch(name: &str) -> PathBuf {
 
 fn replay(journal: &Path) -> (bool, String) {
     let out = Command::new(bin())
+        .env(
+            "PXP_RECOVERY_DIR",
+            std::env::temp_dir().join(format!("pxp-cli-recovery-{}", std::process::id())),
+        )
         .args(["journal", "replay"])
         .arg(journal)
         .output()
@@ -90,6 +94,10 @@ fn a_changed_hash_fails_the_replay() {
 fn an_mcp_session_is_journaled_and_replays() {
     let dir = scratch("mcp");
     let mut child = Command::new(bin())
+        .env(
+            "PXP_RECOVERY_DIR",
+            std::env::temp_dir().join(format!("pxp-cli-recovery-{}", std::process::id())),
+        )
         .args(["mcp", "--journal", "session.pxj"])
         .current_dir(&dir)
         .stdin(Stdio::piped())

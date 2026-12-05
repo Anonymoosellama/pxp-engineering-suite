@@ -8,7 +8,7 @@
 //! create(path, units) ─┐                     ┌─► save() ─► (journal reset, autosave removed)
 //! open(path) ──────────┴─► PartSession ──────┼─► add_block(...) ─► transact ─► recompute ─► journal.record
 //!   └─ OpenNotes: recovery? autosave?        ├─► undo()/redo()  ─► recompute ─► journal.record
-//!                                            ├─► tick(now) ─► Autosaver writes <part>.pxp.autosave when due
+//!                                            ├─► tick(now) ─► Autosaver writes <part>.pxp.autosave (recovery folder) when due
 //!                                            └─► close() (clean: journal and autosave removed)
 //! ```
 //!
@@ -764,6 +764,10 @@ mod tests {
     }
 
     fn scratch(tag: &str) -> PathBuf {
+        // Keep recovery data out of the real per-user folder.
+        let _ = pxp_format::set_recovery_root(
+            std::env::temp_dir().join(format!("pxp-session-recovery-{}", std::process::id())),
+        );
         let d = std::env::temp_dir().join(format!("pxp-session-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
