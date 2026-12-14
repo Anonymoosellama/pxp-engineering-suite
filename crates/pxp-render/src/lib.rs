@@ -27,6 +27,7 @@ pub mod bench;
 pub mod camera;
 pub mod gpu;
 pub mod mouse;
+pub mod normals;
 pub mod snap;
 
 pub use camera::{Camera, Projection, StandardView};

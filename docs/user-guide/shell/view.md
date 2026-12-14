@@ -25,7 +25,9 @@ rotates the view by accident.
 | F8 | Snap to the nearest standard view |
 | Ctrl+F | Fit |
 
-The **View** menu on the top border bar also offers Top, Front, Right,
+The **View** menu on the top border bar starts with **Panes** and
+**Reset Layout** (see [the window](window.md#getting-a-pane-back)). It
+also offers Top, Front, Right,
 Back, Bottom and Left. It has edge and silhouette display toggles,
 Perspective, a **Section** clip along X, Y or Z at an offset, and **Named
 views**: type a name and press Save to store the current view, then click

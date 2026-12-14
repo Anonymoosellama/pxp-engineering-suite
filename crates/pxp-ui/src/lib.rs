@@ -25,6 +25,7 @@
 pub mod defaults;
 pub mod dialog;
 pub mod keys;
+pub mod layout;
 pub mod ribbon;
 pub mod shell;
 pub mod viewport;

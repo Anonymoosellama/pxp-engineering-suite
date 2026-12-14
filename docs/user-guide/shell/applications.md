@@ -17,5 +17,11 @@ reloaded.
 The **Application** ribbon tab lists them all. Shortcuts can be changed
 in [Customer Defaults](customer-defaults.md).
 
+Shortcuts match the key's label first and its position on the keyboard
+second. On Windows, Ctrl+Alt is the same as AltGr, and some keyboard
+layouts turn Ctrl+Alt+M into another character (µ on German layouts);
+the position fallback still finds Ctrl+Alt+M. If a shortcut still does
+nothing, open **Help › Keyboard Log** (see [the window](window.md#help)).
+
 **Roles** (resource bar): Essentials shows the Home tab only, Advanced
 every tab.
