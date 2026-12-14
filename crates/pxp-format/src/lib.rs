@@ -12,8 +12,10 @@
 //! - **Recovery journal**: [`PartFile::record`] after every committed document
 //!   transaction; [`Opened::recovery`] and [`PartFile::recovered_document`] on
 //!   the next open after a crash.
-//! - **Rolling backups** of the previous saves (`part.pxp.bak1` newest).
-//! - **Advisory lock** (`part.pxp.lock`) so two sessions never write one part.
+//! - **Rolling backups** of the previous saves (`part.pxp.bak1` newest), in
+//!   the part's recovery folder ([`recovery`]).
+//! - **Advisory lock** (`part.pxp.lock`, beside the part) so two sessions
+//!   never write one part; deleted when the part is closed.
 //! - **Schema versions and migrations** ([`schema`]); newer files open
 //!   read-only.
 //! - **The explicit binary codec** ([`codec`]) for properties; payloads of
@@ -22,11 +24,19 @@
 //! ## Files on disk
 //!
 //! ```text
-//! part.pxp           the part (SQLite, application_id "PXP1")
-//! part.pxp.lock      advisory lock while a session has it open
-//! part.pxp.journal   recovery journal: unsaved committed transactions
-//! part.pxp.bak1..3   previous saves, newest first
+//! <folder>/part.pxp        the part (SQLite, application_id "PXP1")
+//! <folder>/part.pxp.lock   advisory lock, only while a session has it open
+//!
+//! <recovery root>/part-<hash>/          per-user, see `recovery`
+//!     part.pxp.journal   recovery journal: unsaved committed transactions
+//!     part.pxp.autosave  autosaved copy of unsaved work
+//!     part.pxp.bak1..3   previous saves, newest first
 //! ```
+//!
+//! A part closed normally leaves only `part.pxp` in its folder (field test
+//! 2026-12-05). After a crash, `part.pxp.lock` stays until the part is next
+//! opened and closed; it never keeps the part locked (the OS lock died with
+//! the process).
 //!
 //! ## Data flow
 //!
@@ -53,11 +63,13 @@
 
 pub mod codec;
 mod journal;
+pub mod recovery;
 pub mod schema;
 mod store;
 
 pub use codec::CodecError;
 pub use journal::RecoverySummary;
+pub use recovery::{RecoveryDir, recovery_root, set_recovery_root};
 pub use schema::{APPLICATION_ID, Migration, SCHEMA_VERSION};
 pub use store::CHUNK_BYTES;
 
@@ -202,7 +214,8 @@ pub struct Opened {
     /// How the schema compared.
     pub schema: SchemaStatus,
     /// A complete autosaved copy of unsaved work made on top of exactly
-    /// this save (`<part>.pxp.autosave`). The recovery journal, which holds
+    /// this save (`<part>.pxp.autosave` in the recovery folder). The
+    /// recovery journal, which holds
     /// every committed transaction, comes first; offer the autosave when the
     /// journal has nothing (it was lost or damaged) or the user declines it,
     /// then call [`PartFile::autosaved_document`] or
@@ -230,6 +243,8 @@ pub struct PartFile {
     lock: Option<FileLock>,
     journal: Option<journal::Journal>,
     read_only: Option<String>,
+    /// Where this part's journal, autosave and backups live.
+    recovery: RecoveryDir,
 }
 
 /// `part.pxp` + `suffix` (for example `part.pxp.lock`).
@@ -264,7 +279,9 @@ impl PartFile {
         let lock = FileLock::try_acquire(&sidecar(path, ".lock"))?;
         let token = new_token();
         write_file(path, meta, token, &doc.snapshot())?;
-        let mut journal = journal::Journal::open(&sidecar(path, ".journal"))?;
+        let recovery = RecoveryDir::for_part(path);
+        recovery.ensure()?;
+        let mut journal = journal::Journal::open(&recovery.journal())?;
         journal.reset(&token)?;
         Ok(Self {
             path: path.to_path_buf(),
@@ -273,6 +290,7 @@ impl PartFile {
             lock: Some(lock),
             journal: Some(journal),
             read_only: None,
+            recovery,
         })
     }
 
@@ -299,6 +317,12 @@ impl PartFile {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// This part's recovery subfolder (journal, autosave, backups).
+    #[must_use]
+    pub fn recovery_dir(&self) -> &RecoveryDir {
+        &self.recovery
     }
 
     /// Part settings as last saved.
@@ -365,7 +389,7 @@ impl PartFile {
         let token = new_token();
         let temp = sidecar(&self.path, &format!(".tmp-{}", std::process::id()));
         let objects = write_file(&temp, meta, token, &doc.snapshot())?;
-        let backups = rotate_backups(&self.path)?;
+        let backups = rotate_backups(&self.path, &self.recovery)?;
         pxp_platform::replace_file(&temp, &self.path)?;
         self.token = token;
         self.meta = meta;
@@ -384,7 +408,8 @@ impl PartFile {
         })
     }
 
-    /// Writes a complete copy of `doc` to `<part>.pxp.autosave`, atomically,
+    /// Writes a complete copy of `doc` to `<part>.pxp.autosave` in the
+    /// part's recovery folder, atomically,
     /// tagged with this file's save token so a later open knows it extends
     /// exactly this save. The part file, its lock and its journal are not
     /// touched. A save or a clean close removes the autosave.
@@ -393,8 +418,13 @@ impl PartFile {
     /// [`FormatError::ReadOnly`] for a read-only file; I/O or SQLite errors.
     pub fn autosave(&self, doc: &Document) -> Result<PathBuf, FormatError> {
         self.writable()?;
-        let target = sidecar(&self.path, ".autosave");
-        let temp = sidecar(&self.path, &format!(".autosave-tmp-{}", std::process::id()));
+        self.recovery.ensure()?;
+        let target = self.recovery.autosave();
+        // The temporary file sits beside the target: the final rename must
+        // stay on one file system.
+        let temp = self
+            .recovery
+            .file(&format!(".autosave-tmp-{}", std::process::id()));
         write_file(&temp, self.meta, self.token, &doc.snapshot())?;
         pxp_platform::replace_file(&temp, &target)?;
         Ok(target)
@@ -406,7 +436,7 @@ impl PartFile {
     /// [`FormatError::Corrupt`] if there is no autosave for this save, or
     /// the errors of reading a part file.
     pub fn autosaved_document(&self) -> Result<Document, FormatError> {
-        let path = sidecar(&self.path, ".autosave");
+        let path = self.recovery.autosave();
         let (_, base, objects, _) = read_file(&path, &[])?;
         if base != self.token {
             return Err(FormatError::Corrupt(
@@ -422,7 +452,7 @@ impl PartFile {
     /// # Errors
     /// I/O errors deleting it.
     pub fn discard_autosave(&self) -> Result<(), FormatError> {
-        let path = sidecar(&self.path, ".autosave");
+        let path = self.recovery.autosave();
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -449,53 +479,70 @@ impl PartFile {
     ) -> Result<SaveReport, FormatError> {
         self.writable()?;
         let lock = FileLock::try_acquire(&sidecar(path, ".lock"))?;
-        let journal = journal::Journal::open(&sidecar(path, ".journal"))?;
+        let recovery = RecoveryDir::for_part(path);
+        recovery.ensure()?;
+        let journal = journal::Journal::open(&recovery.journal())?;
         let old_path = std::mem::replace(&mut self.path, path.to_path_buf());
         let old_lock = self.lock.replace(lock);
         let old_journal = self.journal.replace(journal);
+        let old_recovery = std::mem::replace(&mut self.recovery, recovery);
         match self.save(doc, meta) {
             Ok(report) => {
+                // Releasing the old lock deletes the old `.lock` file.
                 drop(old_lock);
                 if let Some(j) = old_journal {
                     j.remove()?;
                 }
+                // The old path's backups stay (they are the old file's);
+                // its subfolder goes only if nothing is left in it.
+                old_recovery.remove_if_empty();
                 Ok(report)
             }
             Err(e) => {
                 self.path = old_path;
                 self.lock = old_lock;
                 self.journal = old_journal;
+                self.recovery = old_recovery;
                 Err(e)
             }
         }
     }
 
-    /// Closes the file. A journal holding no unsaved transactions is
-    /// deleted, so a cleanly closed part leaves only the `.pxp`, its
-    /// backups and its lock file (`.lock`, kept: deleting it safely would
-    /// need every platform to re-check the file identity after locking).
-    /// Unsaved transactions stay in the journal for recovery on next open.
-    /// Dropping a `PartFile` without `close` is safe too: the journal is
-    /// simply kept.
+    /// Closes the file. The lock is released and its `.lock` file deleted,
+    /// so a cleanly closed part leaves only the `.pxp` in its folder. A
+    /// journal holding no unsaved transactions is deleted with any stale
+    /// autosave; unsaved transactions stay in the recovery folder and are
+    /// offered on the next open. Backups stay in the recovery folder.
+    ///
+    /// Dropping a `PartFile` without `close` also deletes the `.lock` file
+    /// (the lock's `Drop`), but keeps the journal as it is.
     ///
     /// # Errors
-    /// I/O or SQLite errors reading or deleting the journal.
+    /// I/O or SQLite errors reading or deleting the journal. The lock is
+    /// released, and its file deleted, even then.
     pub fn close(mut self) -> Result<(), FormatError> {
-        if let Some(journal) = self.journal.take()
-            && journal.summary()?.is_none()
-        {
-            journal.remove()?;
-            // Nothing unsaved: an autosave can only be stale.
-            self.discard_autosave()?;
-        }
-        Ok(())
+        let result = (|| {
+            if let Some(journal) = self.journal.take()
+                && journal.summary()?.is_none()
+            {
+                journal.remove()?;
+                // Nothing unsaved: an autosave can only be stale.
+                self.discard_autosave()?;
+            }
+            Ok(())
+        })();
+        // Release the lock last, after the journal is settled: no other
+        // session may open the part while its recovery data is changing.
+        drop(self.lock.take());
+        self.recovery.remove_if_empty();
+        result
     }
 
     /// Existing backup files, newest first.
     #[must_use]
     pub fn backups(&self) -> Vec<PathBuf> {
         (1..=BACKUPS_KEPT)
-            .map(|n| sidecar(&self.path, &format!(".bak{n}")))
+            .map(|n| self.recovery.backup(n))
             .filter(|p| p.exists())
             .collect()
     }
@@ -508,23 +555,25 @@ impl PartFile {
     }
 }
 
-/// Shifts `.bak1 → .bak2 → …` and copies the current file to `.bak1`.
-/// Copy, not rename: the part must exist until the atomic replace.
-fn rotate_backups(path: &Path) -> Result<Vec<PathBuf>, FormatError> {
+/// Shifts `.bak1 → .bak2 → …` in the recovery folder and copies the
+/// current file to `.bak1`. Copy, not rename: the part must exist until the
+/// atomic replace (and the recovery folder may be on another drive).
+fn rotate_backups(path: &Path, recovery: &RecoveryDir) -> Result<Vec<PathBuf>, FormatError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
+    recovery.ensure()?;
     for n in (1..BACKUPS_KEPT).rev() {
-        let from = sidecar(path, &format!(".bak{n}"));
+        let from = recovery.backup(n);
         if from.exists() {
-            let to = sidecar(path, &format!(".bak{}", n + 1));
+            let to = recovery.backup(n + 1);
             std::fs::rename(&from, &to).map_err(io("rotate backup", &from))?;
         }
     }
-    let newest = sidecar(path, ".bak1");
+    let newest = recovery.backup(1);
     std::fs::copy(path, &newest).map_err(io("back up", path))?;
     Ok((1..=BACKUPS_KEPT)
-        .map(|n| sidecar(path, &format!(".bak{n}")))
+        .map(|n| recovery.backup(n))
         .filter(|p| p.exists())
         .collect())
 }
@@ -682,6 +731,7 @@ fn open_with(
     } else {
         Some(FileLock::try_acquire(&sidecar(path, ".lock"))?)
     };
+    let recovery = RecoveryDir::for_part(path);
     let (meta, token, objects, schema) = read_file(path, migrations)?;
     let document = Document::from_objects(objects.into_values(), Box::new(UuidV7Source::new()))
         .map_err(FormatError::InvalidContent)?;
@@ -692,11 +742,14 @@ fn open_with(
         )),
         _ => None,
     };
-    let journal_path = sidecar(path, ".journal");
-    let (journal, recovery) = if read_only.is_some() {
+    let (journal, unsaved) = if read_only.is_some() {
         (None, None)
     } else {
-        let mut journal = journal::Journal::open(&journal_path)?;
+        // Side files from before the recovery folder: move them in first,
+        // under the lock, so their unsaved work is still offered.
+        recovery.adopt_legacy(path)?;
+        recovery.ensure()?;
+        let mut journal = journal::Journal::open(&recovery.journal())?;
         let recovery = if journal.base_token()?.as_deref() == Some(&token[..]) {
             journal.summary()?
         } else {
@@ -708,7 +761,7 @@ fn open_with(
     };
     // An autosave counts only if it was made on top of this exact save
     // (its token is the part's); one left by another save is stale.
-    let autosave_path = sidecar(path, ".autosave");
+    let autosave_path = recovery.autosave();
     let autosave = if read_only.is_none() && autosave_path.exists() {
         match read_file(&autosave_path, migrations) {
             Ok((_, base, _, _)) if base == token => Some(autosave_path),
@@ -728,9 +781,10 @@ fn open_with(
             lock,
             journal,
             read_only,
+            recovery,
         },
         document,
-        recovery,
+        recovery: unsaved,
         schema,
         autosave,
     })

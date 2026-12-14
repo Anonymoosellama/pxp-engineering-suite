@@ -92,7 +92,7 @@ pass `pxp-cli part verify`.
 | Low | File New and Open use an in-app path prompt, not the OS file dialog. |
 | Low | Named views last for the session only; they are not saved in the part. |
 | Low | The recovery prompt shows the last transaction's label, which is often "Update" (the recompute), rather than the user's last command. |
-| Low | A `.pxp.lock` file stays beside a part after PXP exits. It holds no lock: the lock is an OS advisory lock released at exit. |
+| Low | Fixed 2026-12-05: the `.pxp.lock` file is deleted when a part is closed or PXP exits; backups, journal and autosave moved to the per-user recovery folder. After a crash the lock file remains until the part is next opened and closed. |
 | Low | Line coverage is not measured (see section 1). |
 
 ## 5. Decisions you need to make

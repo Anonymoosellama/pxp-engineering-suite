@@ -43,6 +43,10 @@ Fixed by the session 2 implementation (`pxp-format`, design note
   (`pxp_platform::replace_file`); three rolling backups. Incremental saves
   are a later optimisation: at Stage 0 sizes a full rewrite takes
   milliseconds and is simplest to prove crash-safe.
+- Side-file locations (amended 2026-12-05, user request): the journal,
+  the autosave and the backups live in a per-user recovery folder, one
+  subfolder per part path (`pxp_format::recovery`); only the lock stays
+  beside the part, and it is deleted on close. See `docs/design/file-format.md`.
 - Recovery journal: a separate SQLite file (`.journal`, rollback journal,
   `synchronous=FULL`) holding each committed transaction's changed objects,
   tied to the saved file by a random save token.

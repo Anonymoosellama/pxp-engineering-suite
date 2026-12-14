@@ -1924,6 +1924,14 @@ impl Tabs<'_> {
 }
 
 impl eframe::App for Shell {
+    /// Closing the window or File › Exit closes the part properly: the
+    /// `.lock` file beside it is deleted, and a journal with no unsaved
+    /// work is removed (field test 2026-12-05). Unsaved work stays in the
+    /// recovery folder and is offered on the next open, as after a crash.
+    fn on_exit(&mut self) {
+        self.st.close_part();
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         // Keep the graphics window in the dock whatever happened to it,
